@@ -112,7 +112,10 @@ LUNA_THEME = Theme(
 # Tamanho do lote: a fila nunca recebe mais que isso de uma vez. Quando os
 # primeiros itens já estão na pasta, o app avança para as páginas seguintes
 # até juntar um lote do que falta (ou esgotar a lista/o teto de páginas).
+# É só o padrão — quem manda é `Config.tamanho_lote`, ajustável nas configurações.
 MAX_PLAYLIST_ITEMS = 500
+LOTES_DISPONIVEIS = (50, 100, 200, 500, 1000, 2000)
+LOTE_MIN, LOTE_MAX = 10, 5000
 MAX_PAGINAS = 20
 # Cada página seguinte custa mais que a anterior (o yt-dlp precisa percorrer
 # a lista até o ponto pedido), então há também um teto de tempo.
@@ -406,6 +409,7 @@ class Config:
     )
     cookies_modo: str = "arquivo"  # "arquivo" | "firefox"
     max_concurrent: int = 2
+    itens_por_lote: int = MAX_PLAYLIST_ITEMS
     audio_quality: str = "320"
     embed_thumbnail: bool = True
     embed_metadata: bool = True
@@ -432,6 +436,14 @@ class Config:
             CONFIG_FILE.write_text(json.dumps(self.__dict__, indent=2, ensure_ascii=False))
         except OSError:
             pass
+
+    @property
+    def tamanho_lote(self) -> int:
+        """Itens por lote, já protegido contra valor inválido no arquivo."""
+        try:
+            return max(LOTE_MIN, min(int(self.itens_por_lote), LOTE_MAX))
+        except (TypeError, ValueError):
+            return MAX_PLAYLIST_ITEMS
 
     # Subpastas de destino
     @property
@@ -815,14 +827,15 @@ def sessao_cookies(cfg: Config):
 def fetch_info(url: str, cfg: Config, usar_cookies: bool = False, inicio: int = 1) -> dict:
     """Extrai metadados sem baixar (playlists de forma achatada).
 
-    `inicio` é a posição do primeiro item da página (1, 501, 1001…).
+    `inicio` é a posição do primeiro item da página (1, 501, 1001… para um
+    lote de 500).
     """
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "extract_flat": "in_playlist",
-        "playlist_items": f"{inicio}-{inicio + MAX_PLAYLIST_ITEMS - 1}",
+        "playlist_items": f"{inicio}-{inicio + cfg.tamanho_lote - 1}",
         "socket_timeout": 20,
     }
     if not usar_cookies:
@@ -943,12 +956,13 @@ def coletar_lote(fontes: list[str], cfg: Config, fmt: str, pasta: Path | str, *,
                  ignorar_shorts: bool, ignorar_lives: bool,
                  primeira_pagina: list[dict] | None = None,
                  progresso=None, cancelado=None) -> dict:
-    """Junta até MAX_PLAYLIST_ITEMS itens que ainda faltam baixar.
+    """Junta até `cfg.tamanho_lote` itens que ainda faltam baixar.
 
-    Avança de página em página: se os primeiros 500 já estão na pasta, busca
-    os 500 seguintes, e assim por diante — sem nunca devolver uma pilha maior
+    Avança de página em página: se os primeiros itens já estão na pasta, busca
+    os seguintes, e assim por diante — sem nunca devolver uma pilha maior
     que um lote.
     """
+    por_lote = cfg.tamanho_lote
     estado = _estado_da_pasta(pasta, fmt)  # lê a pasta uma vez só
     novos: list[dict] = []
     vistos = ja_total = shorts_total = lives_total = 0
@@ -962,7 +976,7 @@ def coletar_lote(fontes: list[str], cfg: Config, fmt: str, pasta: Path | str, *,
                 mais = True  # demorou demais: entrega o que já achou
                 break
             if cancelado and cancelado():
-                return {"entries": novos[:MAX_PLAYLIST_ITEMS], "vistos": vistos,
+                return {"entries": novos[:por_lote], "vistos": vistos,
                         "ja_baixados": ja_total, "shorts_ignorados": shorts_total,
                         "lives_ignoradas": lives_total, "mais": True}
 
@@ -971,14 +985,14 @@ def coletar_lote(fontes: list[str], cfg: Config, fmt: str, pasta: Path | str, *,
             else:
                 if progresso:
                     progresso(vistos, len(novos))
-                brutas = _pagina(fonte, cfg, pagina * MAX_PLAYLIST_ITEMS + 1, False)
+                brutas = _pagina(fonte, cfg, pagina * por_lote + 1, False)
                 if brutas is None:
                     break  # fonte indisponível não invalida as demais
             pagina += 1
             if not brutas:
                 break
             vistos += len(brutas)
-            fim_da_fonte = len(brutas) < MAX_PLAYLIST_ITEMS
+            fim_da_fonte = len(brutas) < por_lote
 
             restantes = brutas
             if ignorar_lives:
@@ -994,7 +1008,7 @@ def coletar_lote(fontes: list[str], cfg: Config, fmt: str, pasta: Path | str, *,
                 shorts_total += len(shorts)
             novos.extend(restantes)
 
-            if len(novos) >= MAX_PLAYLIST_ITEMS:
+            if len(novos) >= por_lote:
                 mais = not (fim_da_fonte and indice == len(fontes) - 1)
                 break
             if fim_da_fonte:
@@ -1002,11 +1016,11 @@ def coletar_lote(fontes: list[str], cfg: Config, fmt: str, pasta: Path | str, *,
         else:
             mais = True  # teto de páginas: pode haver mais adiante
 
-        if len(novos) >= MAX_PLAYLIST_ITEMS:
+        if len(novos) >= por_lote:
             break
 
-    if len(novos) > MAX_PLAYLIST_ITEMS:
-        novos = novos[:MAX_PLAYLIST_ITEMS]
+    if len(novos) > por_lote:
+        novos = novos[:por_lote]
         mais = True
 
     return {"entries": novos, "vistos": vistos, "ja_baixados": ja_total,
@@ -1295,7 +1309,7 @@ class AddDownloadScreen(ModalScreen[dict | None]):
                 texto.append(f" de {vistos} vistos")
             if summary.get("mais"):
                 texto.append(
-                    f"\n         lote de {MAX_PLAYLIST_ITEMS} — repita o link depois "
+                    f"\n         lote de {self._cfg.tamanho_lote} — repita o link depois "
                     "para continuar", "dim",
                 )
             if ja_baixados:
@@ -1432,6 +1446,16 @@ class SettingsScreen(ModalScreen[bool]):
                             value=cfg.audio_quality if cfg.audio_quality in ("128", "192", "256", "320") else "320",
                             id="cfg-audio",
                         )
+                yield Label("Itens por lote (máximo enfileirado de uma vez)",
+                            classes="campo-label")
+                # O valor salvo entra na lista mesmo se não for um dos padrões
+                lotes = sorted({*LOTES_DISPONIVEIS, cfg.tamanho_lote})
+                yield Select(
+                    [(str(n), n) for n in lotes],
+                    allow_blank=False,
+                    value=cfg.tamanho_lote,
+                    id="cfg-lote",
+                )
                 with Horizontal(classes="linha-switch"):
                     yield Switch(value=cfg.embed_thumbnail, id="cfg-thumb")
                     yield Label("Incorporar thumbnail nos arquivos")
@@ -1481,6 +1505,7 @@ class SettingsScreen(ModalScreen[bool]):
         cfg.cookies_modo = str(self.query_one("#cfg-cookies-modo", Select).value)
         cfg.max_concurrent = int(self.query_one("#cfg-simultaneos", Select).value)
         cfg.audio_quality = str(self.query_one("#cfg-audio", Select).value)
+        cfg.itens_por_lote = int(self.query_one("#cfg-lote", Select).value)
         cfg.embed_thumbnail = self.query_one("#cfg-thumb", Switch).value
         cfg.embed_metadata = self.query_one("#cfg-meta", Switch).value
         cfg.ignorar_shorts = self.query_one("#cfg-shorts", Switch).value

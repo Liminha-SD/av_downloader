@@ -191,7 +191,7 @@ def t_baixados():
 def _catalogo(total: int, live: bool = False):
     """Substitui fetch_info por uma lista sintética de `total` itens."""
     def fake(url, cfg, usar_cookies=False, inicio=1):
-        fim = min(inicio + m.MAX_PLAYLIST_ITEMS - 1, total)
+        fim = min(inicio + cfg.tamanho_lote - 1, total)
         entradas = [
             {"_type": "url", "id": f"v{n}", "title": f"Vídeo {n}",
              "url": f"https://www.youtube.com/watch?v=v{n}",
@@ -210,7 +210,8 @@ def _marcar_baixados(pasta: Path, quantos: int, de: int = 1) -> None:
 
 
 def _coletar(url="https://www.youtube.com/playlist?list=PL1", **kwargs):
-    return m.coletar_lote([url], _cfg(), kwargs.pop("fmt", "video:best"),
+    return m.coletar_lote([url], kwargs.pop("cfg", None) or _cfg(),
+                          kwargs.pop("fmt", "video:best"),
                           kwargs.pop("pasta"), ignorar_shorts=kwargs.pop("ignorar_shorts", True),
                           ignorar_lives=kwargs.pop("ignorar_lives", True), **kwargs)
 
@@ -331,6 +332,59 @@ def t_paginacao_limites():
         assert lote["mais"] is True
     finally:
         m.fetch_info = real
+
+
+@teste("paginação: tamanho do lote vem das configurações")
+def t_lote_configuravel():
+    cfg = _cfg()
+    cfg.itens_por_lote = 120
+
+    capturado = {}
+
+    class Espiao:
+        def __init__(self, opts):
+            capturado.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {}
+
+    real_ydl = m.yt_dlp.YoutubeDL
+    m.yt_dlp.YoutubeDL = Espiao
+    try:
+        m.fetch_info("u", cfg)
+        assert capturado["playlist_items"] == "1-120", capturado["playlist_items"]
+    finally:
+        m.yt_dlp.YoutubeDL = real_ydl
+
+    pasta = _TMP / "lote_cfg"
+    shutil.rmtree(pasta, ignore_errors=True)
+    _marcar_baixados(pasta, 120)  # a primeira página inteira já está na pasta
+    real = m.fetch_info
+    m.fetch_info = _catalogo(1000)
+    try:
+        lote = _coletar(cfg=cfg, pasta=pasta)
+    finally:
+        m.fetch_info = real
+    ids = [e["id"] for e in lote["entries"]]
+    assert len(ids) == 120, len(ids)
+    assert ids[0] == "v121" and ids[-1] == "v240", (ids[0], ids[-1])
+    assert lote["vistos"] == 240, lote["vistos"]
+    assert lote["mais"] is True
+
+    # valor inválido no config.json não derruba: cai no padrão
+    ruim = _cfg()
+    ruim.itens_por_lote = "muitos"
+    assert ruim.tamanho_lote == m.MAX_PLAYLIST_ITEMS
+    ruim.itens_por_lote = 0
+    assert ruim.tamanho_lote == m.LOTE_MIN
+    ruim.itens_por_lote = 10**9
+    assert ruim.tamanho_lote == m.LOTE_MAX
 
 
 async def _modal_playlist(app, url="https://www.youtube.com/playlist?list=PL1"):
